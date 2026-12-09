@@ -1,0 +1,79 @@
+-- DEV ONLY.
+-- Keeps yesterday and today using UTC dates.
+-- Does NOT modify github_audit_events_normalized.
+
+DECLARE v_keep_from DATE DEFAULT
+  DATE_SUB(CURRENT_DATE('UTC'), INTERVAL 1 DAY);
+
+DECLARE v_keep_from_timestamp TIMESTAMP DEFAULT
+  TIMESTAMP(v_keep_from, 'UTC');
+
+BEGIN
+  BEGIN TRANSACTION;
+
+  -- Ensure cleanup will preserve a usable current licence inventory.
+  ASSERT NOT EXISTS (
+    SELECT 1
+    FROM (
+      SELECT
+        enterprise_slug,
+        snapshot_date
+      FROM
+        `db-dev-l4to-mp-github.github_governance.github_license_snapshot_runs`
+      WHERE
+        snapshot_date >= DATE '0001-01-01'
+        AND status = 'COMPLETE'
+        AND collection_completed_at IS NOT NULL
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY enterprise_slug
+        ORDER BY
+          snapshot_date DESC,
+          collection_completed_at DESC,
+          snapshot_run_id DESC
+      ) = 1
+    )
+    WHERE snapshot_date < v_keep_from
+  ) AS
+    'Latest COMPLETE licence snapshot is older than cutoff. Collect a fresh snapshot before cleanup.';
+
+  -- Dormancy assessment history.
+  DELETE FROM
+    `db-dev-l4to-mp-github.github_governance.github_license_dormancy_daily`
+  WHERE assessment_date < v_keep_from;
+
+  DELETE FROM
+    `db-dev-l4to-mp-github.github_governance.github_dormancy_assessment_runs`
+  WHERE run_date < v_keep_from;
+
+  -- Activity aggregates and processing history.
+  DELETE FROM
+    `db-dev-l4to-mp-github.github_governance.github_user_activity_action_daily`
+  WHERE activity_date < v_keep_from;
+
+  DELETE FROM
+    `db-dev-l4to-mp-github.github_governance.github_user_activity_summary`
+  WHERE calculated_at < v_keep_from_timestamp;
+
+  DELETE FROM
+    `db-dev-l4to-mp-github.github_governance.github_activity_processing_runs`
+  WHERE run_date < v_keep_from;
+
+  -- Licence inventory history.
+  DELETE FROM
+    `db-dev-l4to-mp-github.github_governance.github_license_user_snapshot`
+  WHERE snapshot_date < v_keep_from;
+
+  DELETE FROM
+    `db-dev-l4to-mp-github.github_governance.github_license_snapshot_runs`
+  WHERE snapshot_date < v_keep_from;
+
+  COMMIT TRANSACTION;
+
+EXCEPTION WHEN ERROR THEN
+  ROLLBACK TRANSACTION;
+  RAISE;
+END;
+
+SELECT
+  'DEV cleanup completed; normalized audit events unchanged' AS result,
+  v_keep_from_timestamp AS retained_from_utc;
