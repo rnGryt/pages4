@@ -1,79 +1,44 @@
--- DEV ONLY.
--- Keeps yesterday and today using UTC dates.
--- Does NOT modify github_audit_events_normalized.
+Build sql/manual/dev/github_dormancy_assessment_preview.sql.
 
-DECLARE v_keep_from DATE DEFAULT
-  DATE_SUB(CURRENT_DATE('UTC'), INTERVAL 1 DAY);
+Inspect our current Terraform schemas, activity refresh SQL,
+exclusion-management script and progress document first.
 
-DECLARE v_keep_from_timestamp TIMESTAMP DEFAULT
-  TIMESTAMP(v_keep_from, 'UTC');
+Use existing tables. This preview must make no persistent writes,
+including no assessment-run log writes.
 
-BEGIN
-  BEGIN TRANSACTION;
+Requirements:
+1. Freeze one selected COMPLETE licence inventory, the current published
+   activity summary, its matching processing-run/rule snapshot, and exclusions.
+2. Return one proposed assessment row per licensed identity.
+3. Match within enterprise using verified numeric IDs where available,
+   otherwise conservative login matching with uniqueness in both directions.
+4. Preserve ambiguous, login-only and unmatched identities.
+5. Validate exclusions and aggregate multiple matches before joining.
+6. Keep activity observation cutoff separate from assessment time.
+7. Calculate inactivity using exact timestamps and the strict >60-day boundary.
+8. Preserve the current DEV qualifying-activity definition, including its
+   UNKNOWN-origin limitation, without claiming confirmed personal initiation.
+9. Preserve NULL for unknown ages or unavailable measures.
+10. Apply quality reasons for stale inputs, material coverage gaps,
+    uncertain identity and legacy evidence. Do not hardcode VALIDATED.
+11. Leave review_eligible NULL where the evidence or policy decision is
+    unresolved. Valid active exclusions must prevent review eligibility.
+12. Copy event references from the activity summary. Avoid a broad normalized
+    audit scan; descriptive event enrichment is optional.
+13. Use explicit columns and required partition filters.
 
-  -- Ensure cleanup will preserve a usable current licence inventory.
-  ASSERT NOT EXISTS (
-    SELECT 1
-    FROM (
-      SELECT
-        enterprise_slug,
-        snapshot_date
-      FROM
-        `db-dev-l4to-mp-github.github_governance.github_license_snapshot_runs`
-      WHERE
-        snapshot_date >= DATE '0001-01-01'
-        AND status = 'COMPLETE'
-        AND collection_completed_at IS NOT NULL
-      QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY enterprise_slug
-        ORDER BY
-          snapshot_date DESC,
-          collection_completed_at DESC,
-          snapshot_run_id DESC
-      ) = 1
-    )
-    WHERE snapshot_date < v_keep_from
-  ) AS
-    'Latest COMPLETE licence snapshot is older than cutoff. Collect a fresh snapshot before cleanup.';
+Return small grouped result sets showing:
+- Selected input IDs, timestamps and coverage.
+- Input licence count versus proposed output count.
+- Duplicate output keys and matching collisions.
+- Identity-match outcomes.
+- Inactivity bands, assessment statuses and quality reasons.
+- Exclusion outcomes and review-eligibility counts.
 
-  -- Dormancy assessment history.
-  DELETE FROM
-    `db-dev-l4to-mp-github.github_governance.github_license_dormancy_daily`
-  WHERE assessment_date < v_keep_from;
+Include representative validation cases for:
+recent activity, exactly 60 days, more than 60 days, active exclusion,
+unmatched identity, ambiguous identity, no qualifying activity,
+legacy evidence, stale input and material coverage gaps.
 
-  DELETE FROM
-    `db-dev-l4to-mp-github.github_governance.github_dormancy_assessment_runs`
-  WHERE run_date < v_keep_from;
-
-  -- Activity aggregates and processing history.
-  DELETE FROM
-    `db-dev-l4to-mp-github.github_governance.github_user_activity_action_daily`
-  WHERE activity_date < v_keep_from;
-
-  DELETE FROM
-    `db-dev-l4to-mp-github.github_governance.github_user_activity_summary`
-  WHERE calculated_at < v_keep_from_timestamp;
-
-  DELETE FROM
-    `db-dev-l4to-mp-github.github_governance.github_activity_processing_runs`
-  WHERE run_date < v_keep_from;
-
-  -- Licence inventory history.
-  DELETE FROM
-    `db-dev-l4to-mp-github.github_governance.github_license_user_snapshot`
-  WHERE snapshot_date < v_keep_from;
-
-  DELETE FROM
-    `db-dev-l4to-mp-github.github_governance.github_license_snapshot_runs`
-  WHERE snapshot_date < v_keep_from;
-
-  COMMIT TRANSACTION;
-
-EXCEPTION WHEN ERROR THEN
-  ROLLBACK TRANSACTION;
-  RAISE;
-END;
-
-SELECT
-  'DEV cleanup completed; normalized audit events unchanged' AS result,
-  v_keep_from_timestamp AS retained_from_utc;
+Prepare the preview and explain unresolved mappings.
+The publisher and schedule are the following work item.
